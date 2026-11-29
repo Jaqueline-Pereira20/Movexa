@@ -1,4 +1,7 @@
 ﻿import { useEffect, useMemo, useState } from 'react';
+import { formatDeadline, withdrawalDeadline } from './withdrawal';
+import Terms from './Terms';
+import AdminFinance, { financeRows, financeTabs, useAdminFinance } from './AdminFinance';
 import { ArrowRight, BookOpen, Calculator, ChevronDown, Heart, Laptop, LibraryBig, Menu, Search, ShieldCheck, SlidersHorizontal, Sparkles, X } from 'lucide-react';
 
 const API = import.meta.env.VITE_API_URL || '/api';
@@ -21,6 +24,48 @@ const dealLabels = { SALE: 'À venda', TRADE: 'Troca', DONATION: 'Doação', REN
 const conditionLabels = { NEW: 'Novo', LIKE_NEW: 'Quase novo', GOOD: 'Bom estado', FAIR: 'Usado' };
 const money = (value) => value == null ? null : Number(value).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 
+const readPaymentHash = () => window.location.hash.startsWith('#pagamento=') ? window.location.hash.slice('#pagamento='.length) : '';
+const paymentUrl = (negotiationId) => `${window.location.origin}/#pagamento=${negotiationId}`;
+
+// Mesmas regras de cobrança de apps/api/src/routes/negotiations.js.
+const COMMISSION_RATE = 0.12;
+const TRADE_FEE = 3.9;
+
+function PriceBreakdown({ dealType, price }) {
+  const cents = Math.round(Number(price || 0) * 100);
+  const feeCents = Math.round(cents * COMMISSION_RATE);
+  const paid = dealType === 'SALE' || dealType === 'RENTAL';
+  const period = dealType === 'RENTAL' ? ' (por período)' : '';
+  return (
+    <div className="price-breakdown full" aria-live="polite">
+      <strong>Como o valor é calculado</strong>
+      {dealType === 'DONATION' && <p>Doação é gratuita: não há taxa nem pagamento.</p>}
+      {dealType === 'TRADE' && (
+        <>
+          <p>Não há preço de venda. Cada participante paga uma taxa fixa.</p>
+          <dl>
+            <div><dt>Sua taxa</dt><dd>{money(TRADE_FEE)}</dd></div>
+            <div><dt>Taxa da outra pessoa</dt><dd>{money(TRADE_FEE)}</dd></div>
+            <div className="total"><dt>Total de taxas da troca</dt><dd>{money(TRADE_FEE * 2)}</dd></div>
+          </dl>
+        </>
+      )}
+      {paid && cents <= 0 && <p>Digite um preço para ver o cálculo. A comissão da Movexa é de 12%, somada ao seu preço e paga pelo comprador.</p>}
+      {paid && cents > 0 && (
+        <>
+          <dl>
+            <div><dt>Seu preço{period}</dt><dd>{money(cents / 100)}</dd></div>
+            <div><dt>+ Comissão Movexa (12% de {money(cents / 100)})</dt><dd>{money(feeCents / 100)}</dd></div>
+            <div className="total"><dt>= Preço final pago pelo comprador</dt><dd>{money((cents + feeCents) / 100)}</dd></div>
+            <div><dt>Valor destinado a você</dt><dd>{money(cents / 100)}</dd></div>
+          </dl>
+          <p>A comissão não é descontada do seu preço. O repasse é liberado pela administração depois que o comprador confirma o recebimento e, em vendas, após o prazo de 7 dias corridos para desistência. No anúncio aparece o seu preço; a comissão é somada no pagamento.</p>
+        </>
+      )}
+    </div>
+  );
+}
+
 export default function App() {
   const [listings, setListings] = useState(examples);
   const [search, setSearch] = useState('');
@@ -30,6 +75,9 @@ export default function App() {
   const [notice, setNotice] = useState('');
   const [modal, setModal] = useState('');
   const [imagePreview, setImagePreview] = useState('');
+  const [listingDeal, setListingDeal] = useState('SALE');
+  const [listingPrice, setListingPrice] = useState('');
+  useEffect(() => { if (modal !== 'listing') { setListingDeal('SALE'); setListingPrice(''); } }, [modal]);
   const [selectedListing, setSelectedListing] = useState(null);
   const [user, setUser] = useState(() => { try { return JSON.parse(localStorage.getItem('movexa-user')); } catch { return null; } });
   const [token, setToken] = useState(() => localStorage.getItem('movexa-token') || '');
@@ -41,19 +89,39 @@ export default function App() {
   const [activeNegotiationTab, setActiveNegotiationTab] = useState('conversation');
   const [paymentMethod, setPaymentMethod] = useState('PIX');
   const [messageDraft, setMessageDraft] = useState('');
+  const [paymentLink, setPaymentLink] = useState(() => readPaymentHash());
   const [loadingNegotiations, setLoadingNegotiations] = useState(false);
   const [pendingListings, setPendingListings] = useState([]);
   const [loadingPending, setLoadingPending] = useState(false);
-  const [pendingPayments, setPendingPayments] = useState([]);
-  const [loadingPayments, setLoadingPayments] = useState(false);
-  const [reviewingPayment, setReviewingPayment] = useState('');
-  const [pendingPayouts, setPendingPayouts] = useState([]);
-  const [loadingPayouts, setLoadingPayouts] = useState(false);
-  const [authorizingPayout, setAuthorizingPayout] = useState('');
   const [myListings, setMyListings] = useState([]);
+  const [cancelOpen, setCancelOpen] = useState('');
+  const [cancelReason, setCancelReason] = useState('');
+  const [receiptText, setReceiptText] = useState('');
+  const [receiptFile, setReceiptFile] = useState(null);
+  const [resetToken, setResetToken] = useState(() => window.location.hash.startsWith('#redefinir=') ? window.location.hash.slice('#redefinir='.length) : '');
+  const [sending, setSending] = useState(false);
+  useEffect(() => {
+    setCancelOpen(''); setCancelReason(''); setReceiptText(''); setReceiptFile(null);
+  }, [selectedNegotiation?.id]);
+  useEffect(() => {
+    const readHash = () => { if (window.location.hash.startsWith('#redefinir=')) setResetToken(window.location.hash.slice('#redefinir='.length)); };
+    window.addEventListener('hashchange', readHash);
+    return () => window.removeEventListener('hashchange', readHash);
+  }, []);
+  useEffect(() => { if (resetToken) setModal('reset'); }, [resetToken]);
   const [loadingMyListings, setLoadingMyListings] = useState(false);
   const [myListingsFilter, setMyListingsFilter] = useState('ALL');
   const [moderatingListing, setModeratingListing] = useState('');
+  const [adminTab, setAdminTab] = useState('listings');
+  const [termsRole, setTermsRole] = useState('');
+  const [listingsRefresh, setListingsRefresh] = useState(0);
+  const isAdminView = activeView === 'admin' && Boolean(token) && user?.role === 'ADMIN';
+  const finance = useAdminFinance(API, token, isAdminView, setNotice);
+  useEffect(() => {
+    if (!isAdminView) return;
+    const timer = setInterval(() => setListingsRefresh((value) => value + 1), 10000);
+    return () => clearInterval(timer);
+  }, [isAdminView]);
   const [rejectionListingId, setRejectionListingId] = useState('');
   const [rejectionReason, setRejectionReason] = useState('');
   const [profileForm, setProfileForm] = useState({
@@ -75,7 +143,7 @@ export default function App() {
       .catch(() => { if (active) setListings(examples.filter((item) => (!search || item.title.toLowerCase().includes(search.toLowerCase())) && (!category || item.category === category) && (!dealType || item.dealType === dealType))); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [query, search, category, dealType]);
+  }, [query, search, category, dealType, activeView]);
     useEffect(() => {
     if (!user || !token) {
       setNegotiations([]);
@@ -128,7 +196,7 @@ export default function App() {
     }
 
     let active = true;
-    setLoadingPending(true);
+    if (!pendingListings.length) setLoadingPending(true);
 
     fetch(`${API}/listings/admin/pending`, {
       headers: {
@@ -157,81 +225,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [user, token]);
-  useEffect(() => {
-    if (!user || !token || user.role !== 'ADMIN') {
-      setPendingPayments([]);
-      setLoadingPayments(false);
-      return;
-    }
-
-    let active = true;
-    setLoadingPayments(true);
-
-    fetch(`${API}/negotiations/admin/payments`, {
-      headers: {
-        Authorization: `Bearer ${token}`
-      }
-    })
-      .then(async (response) => {
-        const data = await response.json();
-
-        if (!response.ok) {
-          throw new Error(data.error || 'Não foi possível carregar os pagamentos pendentes.');
-        }
-
-        return data;
-      })
-      .then((data) => {
-        if (active) setPendingPayments(data.items || []);
-      })
-      .catch((error) => {
-        if (active) setNotice(error.message);
-      })
-      .finally(() => {
-        if (active) setLoadingPayments(false);
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [user, token]);
-  useEffect(() => {
-    if (!user || !token || user.role !== 'ADMIN') {
-      setPendingPayouts([]);
-      setLoadingPayouts(false);
-      return;
-    }
-
-    let active = true;
-    setLoadingPayouts(true);
-
-    fetch(`${API}/negotiations/admin/payouts`, {
-      headers: {
-        Authorization: `Bearer ${token}`
-      }
-    })
-      .then(async (response) => {
-        const data = await response.json();
-        if (!response.ok) {
-          throw new Error(data.error || 'Não foi possível carregar as vendas aguardando liberação.');
-        }
-        return data;
-      })
-      .then((data) => {
-        if (active) setPendingPayouts(data.items || []);
-      })
-      .catch((error) => {
-        if (active) setNotice(error.message);
-      })
-      .finally(() => {
-        if (active) setLoadingPayouts(false);
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [user, token]);
+  }, [user, token, activeView, listingsRefresh]);
 
 
   useEffect(() => {
@@ -368,6 +362,121 @@ export default function App() {
     setSelectedListing(item);
     setModal('details');
   }
+  // Fora da página inicial, os links de seção voltam para ela e rolam até o destino.
+  const [pendingSection, setPendingSection] = useState('');
+  useEffect(() => {
+    const openSection = (event) => {
+      const link = event.target.closest?.('a[href^="#"]');
+      const id = link?.getAttribute('href').slice(1);
+      if (activeView === 'home' || !['inicio', 'explorar', 'categorias', 'como-funciona'].includes(id)) return;
+      event.preventDefault();
+      setSelectedNegotiation(null);
+      setActiveView('home');
+      setMobileMenu(false);
+      setPendingSection(id);
+    };
+    document.addEventListener('click', openSection, true);
+    return () => document.removeEventListener('click', openSection, true);
+  }, [activeView]);
+  useEffect(() => {
+    if (activeView !== 'home' || !pendingSection) return;
+    document.getElementById(pendingSection)?.scrollIntoView({ behavior: 'smooth' });
+    setPendingSection('');
+  }, [activeView, pendingSection]);
+
+  async function fetchNegotiations() {
+    const response = await fetch(`${API}/negotiations/mine`, { headers: { Authorization: `Bearer ${token}` } });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Não foi possível carregar as negociações.');
+    return data.items || [];
+  }
+
+  function showNegotiation(items, negotiation, tab) {
+    setNegotiations(items);
+    setSelectedNegotiation(negotiation);
+    setActiveNegotiationTab(tab);
+    setActiveView('negotiations');
+    setModal('');
+    window.scrollTo(0, 0);
+  }
+
+  // Links de pagamento: abrem a negociação na aba de pagamento, após o login.
+  useEffect(() => {
+    const readHash = () => { const id = readPaymentHash(); if (id) setPaymentLink(id); };
+    window.addEventListener('hashchange', readHash);
+    return () => window.removeEventListener('hashchange', readHash);
+  }, []);
+
+  useEffect(() => {
+    if (!paymentLink) return;
+    if (!user || !token) {
+      setModal('login');
+      setNotice('Entre na sua conta para abrir o link de pagamento.');
+      return;
+    }
+    let active = true;
+    fetchNegotiations().then((items) => {
+      if (!active) return;
+      const found = items.find((item) => item.id === paymentLink);
+      if (found) showNegotiation(items, found, ['ACCEPTED', 'COMPLETED'].includes(found.status) ? 'payment' : 'conversation');
+      else setNotice('Este link de pagamento não pertence à sua conta.');
+      setPaymentLink('');
+      window.history.replaceState(null, '', window.location.pathname);
+    }).catch((error) => { if (active) setNotice(error.message); });
+    return () => { active = false; };
+  }, [paymentLink, user, token]);
+
+  // Atualiza a conversa a cada 5 segundos enquanto a tela está aberta.
+  useEffect(() => {
+    if (activeView !== 'negotiations' || !user || !token) return;
+    let active = true;
+    const timer = setInterval(() => {
+      fetchNegotiations().then((items) => {
+        if (!active) return;
+        setNegotiations(items);
+        setSelectedNegotiation((current) => current && (items.find((item) => item.id === current.id) || current));
+      }).catch(() => {});
+    }, 5000);
+    return () => { active = false; clearInterval(timer); };
+  }, [activeView, user, token]);
+
+  async function postMessage(negotiationId, content) {
+    const response = await fetch(`${API}/negotiations/${negotiationId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ content })
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Não foi possível enviar a mensagem.');
+    const add = (item) => item && item.id === negotiationId && !item.messages.some((message) => message.id === data.message.id)
+      ? { ...item, messages: [...item.messages, data.message] }
+      : item;
+    setNegotiations((current) => current.map(add));
+    setSelectedNegotiation(add);
+  }
+
+  async function generatePaymentLink() {
+    setSending(true);
+    try {
+      await postMessage(selectedNegotiation.id, `Link de pagamento Movexa: ${paymentUrl(selectedNegotiation.id)}`);
+      setNotice('Link de pagamento enviado na conversa.');
+    } catch (error) { setNotice(error.message); } finally { setSending(false); }
+  }
+
+  async function copyPaymentLink() {
+    try {
+      await navigator.clipboard.writeText(paymentUrl(selectedNegotiation.id));
+      setNotice('Link copiado!');
+    } catch { setNotice(`Copie o link: ${paymentUrl(selectedNegotiation.id)}`); }
+  }
+
+  // Só o link da própria negociação, no endereço do site, vira botão.
+  function renderMessage(content) {
+    const url = paymentUrl(selectedNegotiation.id);
+    if (!content.endsWith(url)) return content;
+    return <>{content.slice(0, -url.length)}<button type="button" className="payment-link" onClick={() => ['ACCEPTED', 'COMPLETED'].includes(selectedNegotiation.status) && setActiveNegotiationTab('payment')}>Abrir página de pagamento</button><small className="payment-url">{url}</small></>;
+  }
+
   async function startNegotiation() {
   if (!user || !token) {
     setModal('login');
@@ -383,6 +492,13 @@ export default function App() {
   const content = `Olá! Tenho interesse no material "${selectedListing.title}". Gostaria de conversar sobre ele.`;
 
   try {
+    const existing = await fetchNegotiations();
+    const current = existing.find((item) => item.listing?.id === selectedListing.id && item.buyerId === user.id && ['OPEN', 'ACCEPTED'].includes(item.status));
+    if (current) {
+      showNegotiation(existing, current, 'conversation');
+      return;
+    }
+
     const response = await fetch(`${API}/negotiations`, {
       method: 'POST',
       headers: {
@@ -401,8 +517,9 @@ export default function App() {
       throw new Error(data.error || 'Não foi possível iniciar a negociação.');
     }
 
-    setModal('');
-    setNotice('Negociação iniciada com sucesso! A primeira mensagem foi enviada.');
+    const items = await fetchNegotiations();
+    showNegotiation(items, items.find((item) => item.id === data.negotiation.id) || null, 'conversation');
+    setNotice('Negociação iniciada! A primeira mensagem foi enviada ao anunciante.');
   } catch (error) {
     setNotice(error.message);
   }
@@ -529,70 +646,6 @@ export default function App() {
       setNotice(error.message);
     }
   }
-  async function decideParticipantPayment(paymentId, status) {
-    setReviewingPayment(paymentId);
-
-    try {
-      const response = await fetch(
-        `${API}/negotiations/admin/payments/${paymentId}/decision`,
-        {
-          method: 'PATCH',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`
-          },
-          body: JSON.stringify({ status })
-        }
-      );
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.error || 'Não foi possível analisar o pagamento.');
-      }
-
-      setPendingPayments((current) =>
-        current.filter((item) => item.id !== paymentId)
-      );
-
-      setNotice(data.message);
-    } catch (error) {
-      setNotice(error.message);
-    } finally {
-      setReviewingPayment('');
-    }
-  }
-  async function authorizePayout(negotiationId) {
-    setAuthorizingPayout(negotiationId);
-
-    try {
-      const response = await fetch(
-        `${API}/negotiations/admin/${negotiationId}/payout/authorize`,
-        {
-          method: 'PATCH',
-          headers: {
-            Authorization: `Bearer ${token}`
-          }
-        }
-      );
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.error || 'Não foi possível autorizar a liberação.');
-      }
-
-      setPendingPayouts((current) =>
-        current.filter((item) => item.id !== negotiationId)
-      );
-
-      setNotice(data.message);
-    } catch (error) {
-      setNotice(error.message);
-    } finally {
-      setAuthorizingPayout('');
-    }
-  }
   function updateSelectedNegotiation(updatedNegotiation) {
     setSelectedNegotiation(updatedNegotiation);
     setNegotiations((current) =>
@@ -638,12 +691,56 @@ export default function App() {
     }
   }
 
-  async function uploadDeliveryReceipt(deliveryId, file) {
-    if (!selectedNegotiation || !file) return;
+  async function request(path, options = {}) {
+    const response = await fetch(`${API}${path}`, options);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'Não foi possível concluir a ação.');
+    return data;
+  }
+  const jsonOptions = (method, body) => ({ method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
+
+  async function cancelNegotiation(event) {
+    event.preventDefault();
+    setSending(true);
+    try {
+      const data = await request(`/negotiations/${selectedNegotiation.id}/cancel`, jsonOptions('POST', { reason: cancelReason }));
+      updateSelectedNegotiation({ ...selectedNegotiation, ...data.negotiation });
+      setActiveNegotiationTab('conversation');
+      setCancelOpen(''); setCancelReason('');
+      setNotice(data.message);
+    } catch (error) { setNotice(error.message); } finally { setSending(false); }
+  }
+
+  function closeReset() {
+    setResetToken(''); setModal('');
+    window.history.replaceState(null, '', window.location.pathname);
+  }
+
+  async function submitPasswordRecovery(event) {
+    event.preventDefault();
+    const form = Object.fromEntries(new FormData(event.currentTarget));
+    if (modal === 'reset' && form.password !== form.confirm) { setNotice('As senhas não são iguais.'); return; }
+    setSending(true);
+    try {
+      if (modal === 'forgot') {
+        const data = await request('/auth/forgot-password', jsonOptions('POST', { email: form.email }));
+        setModal(''); setNotice(data.message);
+      } else {
+        const data = await request('/auth/reset-password', jsonOptions('POST', { token: resetToken, password: form.password }));
+        logout(); closeReset(); setModal('login'); setNotice(data.message);
+      }
+    } catch (error) { setNotice(error.message); } finally { setSending(false); }
+  }
+
+  async function uploadDeliveryReceipt(event, deliveryId) {
+    event.preventDefault();
+    if (!selectedNegotiation) return;
+    if (!receiptFile && !receiptText.trim()) { setNotice('Envie uma foto ou escreva um texto.'); return; }
 
     try {
       const formData = new FormData();
-      formData.append('image', file);
+      formData.append('text', receiptText);
+      if (receiptFile) formData.append('image', receiptFile);
 
       const response = await fetch(
         `${API}/negotiations/${selectedNegotiation.id}/deliveries/${deliveryId}/receipt`,
@@ -657,7 +754,7 @@ export default function App() {
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.error || 'Não foi possível enviar a foto do produto recebido.');
+        throw new Error(data.error || 'Não foi possível enviar o comprovante de recebimento.');
       }
 
       const updatedNegotiation = {
@@ -675,6 +772,7 @@ export default function App() {
   }
   async function confirmDelivery(deliveryId) {
     if (!selectedNegotiation) return;
+    if (selectedNegotiation.listing?.dealType === 'SALE' && !window.confirm('Ao confirmar o recebimento, começa o seu prazo de 7 dias corridos para se arrepender da compra. Depois do sétimo dia, não será possível desistir. Confirmar?')) return;
 
     try {
       const response = await fetch(
@@ -712,7 +810,7 @@ export default function App() {
     <header className="topbar"><div className="nav-wrap">
       <a className="brand" href="#inicio" aria-label="Movexa início"><span className="brand-mark">m</span><span>movexa<span className="brand-dot">.</span></span></a>
       <button className="mobile-toggle" onClick={() => setMobileMenu(!mobileMenu)} aria-label="Abrir menu">{mobileMenu ? <X /> : <Menu />}</button>
-      <nav className={mobileMenu ? 'nav-links open' : 'nav-links'}><a href="#explorar" onClick={() => setMobileMenu(false)}>Explorar</a><a href="#categorias" onClick={() => setMobileMenu(false)}>Categorias</a><a href="#como-funciona" onClick={() => { setActiveView('home'); setMobileMenu(false); }}>Como funciona</a>{user && <><button className="nav-view-button" onClick={() => { setProfileForm({ name: user.name || '', institution: user.institution || '', course: user.course || '', location: user.location || '' }); setActiveView('profile'); setMobileMenu(false); }}>Meu perfil</button>{user?.role !== 'ADMIN' && <button className="nav-view-button" onClick={() => { setActiveView('my-listings'); setMobileMenu(false); }}>Meus produtos</button>}<button className="nav-view-button" onClick={() => { setActiveView('negotiations'); setMobileMenu(false); }}>Minhas negociações</button></>}{user?.role === 'ADMIN' && <button className="nav-view-button" onClick={() => { setActiveView('admin'); setMobileMenu(false); }}>Painel administrativo</button>}</nav>
+      <nav className={mobileMenu ? 'nav-links open' : 'nav-links'}><a href="#explorar" onClick={() => setMobileMenu(false)}>Explorar</a><a href="#categorias" onClick={() => setMobileMenu(false)}>Categorias</a><a href="#como-funciona" onClick={() => setMobileMenu(false)}>Como funciona</a>{user && <><button className="nav-view-button" onClick={() => { setProfileForm({ name: user.name || '', institution: user.institution || '', course: user.course || '', location: user.location || '' }); setActiveView('profile'); setMobileMenu(false); }}>Meu perfil</button>{user?.role !== 'ADMIN' && <button className="nav-view-button" onClick={() => { setActiveView('my-listings'); setMobileMenu(false); }}>Meus produtos</button>}<button className="nav-view-button" onClick={() => { setActiveView('negotiations'); setMobileMenu(false); }}>Minhas negociações</button></>}{user?.role === 'ADMIN' && <button className="nav-view-button" onClick={() => { setActiveView('admin'); setMobileMenu(false); }}>Painel administrativo</button>}</nav>
       <div className="nav-actions">{user ? <><span className="welcome">Oi, {user.name.split(' ')[0]}</span><button className="btn btn-outline" onClick={logout}>Sair</button></> : <><button className="login-link" onClick={() => setModal('login')}>Entrar</button><button className="btn btn-dark" onClick={() => setModal('register')}>Criar conta <ArrowRight size={16} /></button></>}<button className="btn btn-orange nav-publish" onClick={() => user ? setModal('listing') : setModal('login')}>Anunciar grátis <span>＋</span></button></div>
     </div></header>
 
@@ -729,7 +827,7 @@ export default function App() {
     <section className="steps"><div className="section-heading"><div><span className="eyebrow">SIMPLES ASSIM</span><h2>Três passos. <em>Uma comunidade.</em></h2></div></div><div className="step-grid"><div className="step-card"><span>01</span><h3>Encontre</h3><p>Busque materiais de outros estudantes para sua próxima etapa.</p></div><div className="step-card"><span>02</span><h3>Converse</h3><p>Combine diretamente com quem está anunciando.</p></div><div className="step-card"><span>03</span><h3>Movimente</h3><p>Compre, troque, alugue ou doe. E passe o conhecimento adiante.</p></div></div></section>
     </main>
 
-    <footer><div className="footer-main"><a className="brand footer-brand" href="#inicio"><span className="brand-mark">m</span><span>movexa<span className="brand-dot">.</span></span></a><p>Conhecimento em movimento.<br />Feito para quem está aprendendo.</p><div className="footer-links"><a href="#explorar">Explorar materiais</a><a href="#como-funciona">Como funciona</a><a href="mailto:oi@movexa.com.br">Fale com a gente</a></div></div><div className="footer-bottom"><span>© 2026 Movexa. Feito para estudantes, com propósito.</span><span>Mais acesso. Menos desperdício. <span className="orange">✳</span></span></div></footer>
+    <footer><div className="footer-main"><a className="brand footer-brand" href="#inicio"><span className="brand-mark">m</span><span>movexa<span className="brand-dot">.</span></span></a><p>Conhecimento em movimento.<br />Feito para quem está aprendendo.</p><div className="footer-links"><a href="#explorar">Explorar materiais</a><a href="#como-funciona">Como funciona</a><a href="mailto:oi@movexa.com.br">Fale com a gente</a></div></div><div className="footer-terms"><button type="button" onClick={() => setTermsRole('buyer')}>Termos do comprador</button><button type="button" onClick={() => setTermsRole('seller')}>Termos do vendedor</button></div><div className="footer-bottom"><span>© 2026 Movexa. Feito para estudantes, com propósito.</span><span>Mais acesso. Menos desperdício. <span className="orange">✳</span></span></div></footer>
     </>) : activeView === 'negotiations' ? (
       <main className="negotiations-page">
         <section className="negotiations-container">
@@ -778,6 +876,51 @@ export default function App() {
                     </div>
                   )}
 
+                  {selectedNegotiation.listing?.dealType === 'SALE' && ['OPEN', 'ACCEPTED'].includes(selectedNegotiation.status) && (() => {
+                    const isBuyer = selectedNegotiation.buyerId === user.id;
+                    const deadline = withdrawalDeadline(selectedNegotiation);
+                    const who = isBuyer ? 'Você tem' : 'O comprador tem';
+                    return (
+                      <div className="withdrawal-notice" role="status">
+                        {!deadline ? <><strong>{who} apenas 7 dias corridos para se arrepender da compra.</strong><p>O prazo começa quando o recebimento é confirmado. Depois do sétimo dia, não é possível desistir.</p></>
+                          : deadline >= new Date() ? <><strong>{isBuyer ? 'Você pode' : 'O comprador pode'} desistir somente até {formatDeadline(deadline)}.</strong><p>São 7 dias corridos desde a confirmação do recebimento (horário de Brasília). Depois disso, não é possível desistir.</p></>
+                            : <><strong>Prazo de desistência encerrado em {formatDeadline(deadline)}.</strong><p>Os 7 dias corridos terminaram.</p></>}
+                      </div>
+                    );
+                  })()}
+
+                  {['OPEN', 'ACCEPTED'].includes(selectedNegotiation.status) &&
+                    (selectedNegotiation.listing?.dealType === 'SALE' && selectedNegotiation.buyerId === user.id
+                      ? !(withdrawalDeadline(selectedNegotiation) < new Date() && withdrawalDeadline(selectedNegotiation))
+                      : !selectedNegotiation.deliveries?.some((item) => item.proofImageUrl || item.receiptImageUrl || item.receiptText || item.confirmedAt)) && (
+                    <div className="negotiation-actions">
+                      {cancelOpen !== selectedNegotiation.id ? (
+                        <button className="btn btn-outline" type="button" onClick={() => setCancelOpen(selectedNegotiation.id)}>
+                          {selectedNegotiation.buyerId !== user.id ? 'Cancelar negociação' : selectedNegotiation.listing?.dealType === 'SALE' ? 'Desistir da compra' : 'Desistir da negociação'}
+                        </button>
+                      ) : (
+                        <form className="inline-form" onSubmit={cancelNegotiation}>
+                          <label>Motivo do cancelamento
+                            <textarea value={cancelReason} onChange={(event) => setCancelReason(event.target.value)} minLength="5" maxLength="500" required />
+                          </label>
+                          <div>
+                            <button className="btn btn-orange" type="submit" disabled={sending}>Confirmar cancelamento</button>
+                            <button className="btn btn-outline" type="button" onClick={() => setCancelOpen('')}>Voltar</button>
+                          </div>
+                        </form>
+                      )}
+                    </div>
+                  )}
+
+                  {selectedNegotiation.status === 'CANCELLED' && (
+                    <div className="negotiation-cancelled">
+                      <strong>Negociação cancelada.</strong>
+                      {selectedNegotiation.cancelReason && <p>Motivo: {selectedNegotiation.cancelReason}</p>}
+                      {selectedNegotiation.refundPending && <p>Reembolso em análise pela administração.</p>}
+                      {selectedNegotiation.refundedAt && <p>Reembolso resolvido em {new Date(selectedNegotiation.refundedAt).toLocaleString('pt-BR')}.</p>}
+                    </div>
+                  )}
+
                   {['ACCEPTED', 'COMPLETED'].includes(selectedNegotiation.status) && (
                     <div className="negotiation-tabs">
                       <button
@@ -797,18 +940,28 @@ export default function App() {
                     </div>
                   )}
 
-                  {activeNegotiationTab === 'conversation' && (
+                  {(activeNegotiationTab === 'conversation' || selectedNegotiation.status === 'CANCELLED') && (
                     <>
                       <div className="negotiation-messages">
                         {selectedNegotiation.messages?.length ? selectedNegotiation.messages.map((message) => (
                           <div key={message.id} className={`negotiation-message ${message.senderId === user.id ? 'mine' : ''}`}>
-                            <p>{message.content}</p>
+                            <p>{renderMessage(message.content)}</p>
                             <small>{new Date(message.createdAt).toLocaleString('pt-BR')}</small>
                           </div>
                         )) : <p className="negotiation-empty">Nenhuma mensagem ainda. Inicie a conversa!</p>}
                       </div>
 
-                      {selectedNegotiation.status !== 'COMPLETED' && (
+                      {selectedNegotiation.listing?.dealType !== 'DONATION' && selectedNegotiation.status === 'OPEN' && (
+                        <p className="payment-link-bar">O link de pagamento fica disponível depois que o anunciante aceitar a negociação.</p>
+                      )}
+                      {selectedNegotiation.listing?.dealType !== 'DONATION' && selectedNegotiation.status === 'ACCEPTED' && (
+                        <div className="payment-link-bar">
+                          <button className="btn btn-orange" type="button" onClick={generatePaymentLink} disabled={sending}>Gerar link de pagamento</button>
+                          <button className="btn btn-outline" type="button" onClick={copyPaymentLink}>Copiar link</button>
+                        </div>
+                      )}
+
+                      {!['COMPLETED', 'CANCELLED'].includes(selectedNegotiation.status) && (
                         <form className="negotiation-form" onSubmit={sendMessage}>
                           <input value={messageDraft} onChange={(event) => setMessageDraft(event.target.value)} placeholder="Digite sua mensagem..." aria-label="Digite sua mensagem" />
                           <button className="btn btn-orange" type="submit" disabled={!messageDraft.trim()}>Enviar</button>
@@ -888,6 +1041,7 @@ export default function App() {
                         ) && (
                           <div className="payment-actions">
                             <h3>Informar pagamento</h3>
+                            {selectedNegotiation.listing?.dealType === 'SALE' && <p className="withdrawal-warning"><strong>Atenção:</strong> depois de confirmar o recebimento, você terá apenas 7 dias corridos para se arrepender da compra.</p>}
                             <label htmlFor="payment-method">Forma de pagamento</label>
                             <select
                               id="payment-method"
@@ -897,6 +1051,8 @@ export default function App() {
                               <option value="PIX">PIX</option>
                               <option value="CARD">Cartão de crédito</option>
                             </select>
+
+                            <p>Ao informar o pagamento, você concorda com os <button type="button" className="terms-link" onClick={() => setTermsRole('buyer')}>termos de uso do comprador</button>.</p>
 
                             <div className="negotiation-actions">
                               <button
@@ -942,21 +1098,21 @@ export default function App() {
                                 {delivery.sender?.name || 'Participante'} → {delivery.receiver?.name || 'Participante'}
                               </h4>
 
-                              {selectedNegotiation.listing?.dealType === 'SALE' ? (
+                              {['SALE', 'RENTAL'].includes(selectedNegotiation.listing?.dealType) ? (
                                 <>
                                   <p>
                                     Situação: <strong>
                                       {delivery.confirmedAt
                                         ? 'Recebimento confirmado'
-                                        : delivery.receiptImageUrl
+                                        : delivery.receiptImageUrl || delivery.receiptText
                                           ? 'Aguardando confirmação'
-                                          : 'Aguardando foto do produto recebido'}
+                                          : 'Aguardando comprovante de recebimento'}
                                     </strong>
                                   </p>
 
                                   {delivery.receiptSentAt && (
                                     <p>
-                                      Foto do produto recebido enviada em: {new Date(delivery.receiptSentAt).toLocaleString('pt-BR')}
+                                      Comprovante enviado em: {new Date(delivery.receiptSentAt).toLocaleString('pt-BR')}
                                     </p>
                                   )}
 
@@ -969,31 +1125,29 @@ export default function App() {
                                     </div>
                                   )}
 
+                                  {delivery.receiptText && <p className="receipt-text">“{delivery.receiptText}”</p>}
+
                                   {selectedNegotiation.status === 'ACCEPTED' &&
                                     delivery.receiverId === user.id &&
                                     !delivery.receiptImageUrl &&
-                                    !delivery.confirmedAt && (
-                                      <div className="delivery-upload">
-                                        <label htmlFor={`delivery-receipt-${delivery.id}`}>
-                                          Enviar foto do produto recebido
+                                    !delivery.receiptText &&
+                                    !delivery.confirmedAt &&
+                                    selectedNegotiation.participantPayments?.some((item) => item.payerId === user.id && item.status === 'APPROVED') && (
+                                      <form className="inline-form" onSubmit={(event) => uploadDeliveryReceipt(event, delivery.id)}>
+                                        <p>Confirme com uma foto, um texto ou os dois.</p>
+                                        <label>Texto
+                                          <textarea value={receiptText} onChange={(event) => setReceiptText(event.target.value)} minLength="10" maxLength="1000" placeholder="Ex.: Recebi o livro hoje, em bom estado." />
                                         </label>
-                                        <input
-                                          id={`delivery-receipt-${delivery.id}`}
-                                          type="file"
-                                          accept="image/png,image/jpeg,image/webp"
-                                          onChange={(event) => {
-                                            const file = event.target.files?.[0];
-                                            if (file) uploadDeliveryReceipt(delivery.id, file);
-                                            event.target.value = '';
-                                          }}
-                                        />
-                                        <small>PNG, JPG ou WEBP. Limite de 5 MB.</small>
-                                      </div>
+                                        <label>Foto (PNG, JPG ou WEBP, até 5 MB)
+                                          <input type="file" accept="image/png,image/jpeg,image/webp" onChange={(event) => setReceiptFile(event.target.files?.[0] || null)} />
+                                        </label>
+                                        <button className="btn btn-orange" type="submit">Enviar comprovante</button>
+                                      </form>
                                     )}
 
                                   {selectedNegotiation.status === 'ACCEPTED' &&
                                     delivery.receiverId === user.id &&
-                                    delivery.receiptImageUrl &&
+                                    (delivery.receiptImageUrl || delivery.receiptText) &&
                                     !delivery.confirmedAt && (
                                       <button
                                         type="button"
@@ -1145,6 +1299,7 @@ export default function App() {
                       <h2>{item.title}</h2>
                       <p>{dealLabels[item.dealType] || item.dealType}</p>
                       <strong>{money(item.price) || 'A combinar'}</strong>
+                      <details className="price-details"><summary>Como o valor é calculado?</summary><PriceBreakdown dealType={item.dealType} price={item.price} /></details>
                       <span className="my-listing-date">
                         Enviado em {item.createdAt ? new Date(item.createdAt).toLocaleDateString('pt-BR') : 'Data não disponível'}
                       </span>
@@ -1266,7 +1421,7 @@ export default function App() {
             <div>
               <span className="eyebrow">GESTÃO MOVEXA</span>
               <h1>Painel <em>administrativo</em></h1>
-              <p>Analise os anúncios enviados pelos estudantes antes de publicá-los.</p>
+              <p>Acompanhe anúncios, pagamentos, liberações e reembolsos.</p>
             </div>
             <button className="btn btn-outline" onClick={() => setActiveView('home')}>Voltar aos anúncios</button>
           </div>
@@ -1279,6 +1434,16 @@ export default function App() {
             </div>
           ) : (
             <>
+              <div className="admin-tabs" role="tablist">
+                {[['listings', 'Anúncios', pendingListings.length], ...Object.entries(financeTabs).map(([key, tab]) => [key, tab.title, financeRows(finance.deals)[key].filter((row) => row.status === tab.filters[0][0]).length])].map(([key, label, count]) => (
+                  <button type="button" role="tab" key={key} aria-selected={adminTab === key} className={adminTab === key ? 'active' : ''} onClick={() => setAdminTab(key)}>
+                    {label} <span title="Itens aguardando ação">{count}</span>
+                  </button>
+                ))}
+              </div>
+
+              {adminTab !== 'listings' && <AdminFinance key={adminTab} tab={adminTab} finance={finance} imageSrc={imageSrc} notify={setNotice} />}
+              {adminTab === 'listings' && (<>
               <div className="admin-section-heading">
                 <div>
                   <h2>Anúncios aguardando aprovação</h2>
@@ -1328,140 +1493,7 @@ export default function App() {
                   ))}
                 </div>
               )}
-            <div className="admin-section-heading" style={{ marginTop: '48px' }}>
-              <div>
-                <h2>Pagamentos aguardando análise</h2>
-                <p>{pendingPayments.length} pagamento(s) pendente(s)</p>
-              </div>
-            </div>
-
-            {loadingPayments ? (
-              <div className="empty-state">
-                <p>Carregando pagamentos pendentes...</p>
-              </div>
-            ) : pendingPayments.length === 0 ? (
-              <div className="empty-state">
-                <ShieldCheck size={32} />
-                <h3>Nenhum pagamento aguardando análise</h3>
-                <p>Quando um estudante informar um pagamento, ele aparecerá aqui.</p>
-              </div>
-            ) : (
-              <div className="admin-listings">
-                {pendingPayments.map((item) => {
-                  const negotiation = item.negotiation;
-                  const listing = negotiation?.listing;
-
-                  return (
-                    <article className="admin-payment-card" key={item.id}>
-                      <div className="admin-listing-info">
-                        <span className="product-category">
-                          {dealLabels[listing?.dealType] || listing?.dealType || 'Negociação'}
-                        </span>
-                        <h3>{listing?.title || 'Produto não informado'}</h3>
-
-                        <div className="admin-listing-details">
-                          <span><strong>Participante:</strong> {item.payer?.name || 'Não informado'}</span>
-                          <span><strong>E-mail:</strong> {item.payer?.email || 'Não informado'}</span>
-                          <span><strong>Comprador:</strong> {negotiation?.buyer?.name || 'Não informado'}</span>
-                          <span><strong>Vendedor:</strong> {negotiation?.seller?.name || 'Não informado'}</span>
-                          <span><strong>Valor informado:</strong> {money(item.amount)}</span>
-                          <span><strong>Forma de pagamento:</strong> {item.method === 'PIX' ? 'PIX' : 'Cartão'}</span>
-                          <span><strong>Data do registro:</strong> {item.reportedAt ? new Date(item.reportedAt).toLocaleString('pt-BR') : 'Não informada'}</span>
-                        </div>
-
-                        <div className="admin-listing-actions">
-                          <button
-                            className="btn btn-orange"
-                            disabled={reviewingPayment === item.id}
-                            onClick={() => decideParticipantPayment(item.id, 'APPROVED')}
-                          >
-                            {reviewingPayment === item.id ? 'Aguarde...' : 'Aprovar pagamento'}
-                          </button>
-                          <button
-                            className="btn btn-outline"
-                            disabled={reviewingPayment === item.id}
-                            onClick={() => decideParticipantPayment(item.id, 'DECLINED')}
-                          >
-                            Recusar pagamento
-                          </button>
-                        </div>
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-            )}
-              <div className="admin-section-heading" style={{ marginTop: '48px' }}>
-                <div>
-                  <h2>Vendas aguardando liberação</h2>
-                  <p>{pendingPayouts.length} venda(s) aguardando liberação</p>
-                </div>
-              </div>
-
-              {loadingPayouts ? (
-                <div className="empty-state">
-                  <p>Carregando vendas aguardando liberação...</p>
-                </div>
-              ) : pendingPayouts.length === 0 ? (
-                <div className="empty-state">
-                  <ShieldCheck size={32} />
-                  <h3>Nenhuma venda aguardando liberação</h3>
-                  <p>As vendas com recebimento confirmado pelo comprador aparecerão aqui.</p>
-                </div>
-              ) : (
-                <div className="admin-listings">
-                  {pendingPayouts.map((item) => {
-                    const receiptDelivery = item.deliveries?.find(
-                      (delivery) => delivery.receiptImageUrl && delivery.confirmedAt
-                    );
-
-                    return (
-                      <article className="admin-payment-card" key={item.id}>
-                        <div className="admin-listing-info">
-                          <span className="product-category">Venda · Recebimento confirmado</span>
-                          <h3>{item.listing?.title || 'Produto não informado'}</h3>
-
-                          <div className="admin-listing-details">
-                            <span><strong>Comprador:</strong> {item.buyer?.name || 'Não informado'}</span>
-                            <span><strong>Vendedor:</strong> {item.seller?.name || 'Não informado'}</span>
-                            <span><strong>Total pago:</strong> {money(item.payment?.totalAmount)}</span>
-                            <span><strong>Valor destinado ao vendedor:</strong> {money(item.payment?.sellerAmount)}</span>
-                            <span>
-                              <strong>Recebimento confirmado em:</strong>{' '}
-                              {receiptDelivery?.confirmedAt
-                                ? new Date(receiptDelivery.confirmedAt).toLocaleString('pt-BR')
-                                : 'Não informado'}
-                            </span>
-                          </div>
-
-                          {receiptDelivery?.receiptImageUrl ? (
-                            <div style={{ marginTop: '16px' }}>
-                              <p><strong>Foto do produto recebido:</strong></p>
-                              <img
-                                src={imageSrc(receiptDelivery.receiptImageUrl)}
-                                alt="Foto do produto recebido pelo comprador"
-                                style={{ maxWidth: '220px', maxHeight: '180px', objectFit: 'cover', borderRadius: '12px' }}
-                              />
-                            </div>
-                          ) : (
-                            <p>Foto de recebimento não disponível.</p>
-                          )}
-
-                          <div className="admin-listing-actions">
-                            <button
-                              className="btn btn-orange"
-                              disabled={authorizingPayout === item.id}
-                              onClick={() => authorizePayout(item.id)}
-                            >
-                              {authorizingPayout === item.id ? 'Aguarde...' : 'Autorizar liberação'}
-                            </button>
-                          </div>
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              )}
+              </>)}
             </>
           )}
         </section>
@@ -1570,6 +1602,8 @@ export default function App() {
                 Localização: {selectedListing.location || 'Não informada'}
               </p>
 
+              {selectedListing.dealType === 'SALE' && <p className="withdrawal-warning"><strong>Arrependimento:</strong> o comprador tem apenas 7 dias corridos, a partir da confirmação do recebimento, para desistir da compra.</p>}
+
               <div className="details-price">
                 {money(selectedListing.price) || 'A combinar'}
                 {selectedListing.dealType === 'RENTAL' && selectedListing.price != null && <small> / período</small>}
@@ -1596,9 +1630,31 @@ export default function App() {
         </section>
       </div>
     )}
-    {modal && modal !== 'details' && <div className="modal-backdrop" onClick={(event) => event.target === event.currentTarget && setModal('')}><section className="modal" role="dialog" aria-modal="true"><button className="modal-close" onClick={() => setModal('')} aria-label="Fechar"><X /></button><span className="eyebrow">{modal === 'listing' ? 'PASSE ADIANTE' : 'BEM-VINDO À MOVEXA'}</span><h2>{modal === 'listing' ? 'Publique seu anúncio.' : modal === 'login' ? 'Que bom ter você de volta.' : 'Seu lugar também é aqui.'}</h2>
-      {modal === 'listing' ? <form onSubmit={createListing} className="form-grid"><label>Título<input name="title" minLength="3" required placeholder="Ex.: Livro de Cálculo" /></label><label>Categoria<input name="category" required placeholder="Ex.: Livros" /></label><label className="full">Descrição<textarea name="description" required minLength="10" placeholder="Conte sobre o material..." /></label><label>Modalidade<select name="dealType"><option value="SALE">Venda</option><option value="TRADE">Troca</option><option value="DONATION">Doação</option><option value="RENTAL">Aluguel</option></select></label><label>Preço (R$)<input name="price" type="number" min="0" step="0.01" placeholder="Deixe em branco se não se aplica" /></label><label>Condição<select name="condition"><option value="GOOD">Bom estado</option><option value="NEW">Novo</option><option value="LIKE_NEW">Quase novo</option><option value="FAIR">Usado</option></select></label><label>Localização<input name="location" required defaultValue={user?.location || ''} placeholder="Cidade, UF" /></label><label className="full">Foto do material (PNG, JPG ou WEBP)<input name="image" type="file" accept="image/png,image/jpeg,image/webp" onChange={(event) => { const file = event.target.files?.[0]; setImagePreview(file ? URL.createObjectURL(file) : ""); }} /><small>Selecione uma imagem de até 5 MB.</small></label>{imagePreview && <div className="image-preview full"><img src={imagePreview} alt="Prévia da imagem do anúncio" /></div>}<button className="btn btn-orange full" type="submit">Enviar para aprovação <ArrowRight size={16} /></button></form> : <form onSubmit={submitAuth} className="form-grid">{modal === 'register' && <><label className="full">Nome completo<input name="name" minLength="2" required autoComplete="name" /></label><label className="full">Curso<input name="course" required /></label><label className="full">Cidade, estado<input name="location" required placeholder="Ex.: São Paulo, SP" /></label></>}<label className="full">E-mail<input name="email" type="email" required autoComplete="email" />{modal === 'register' && <small>Use seu e-mail institucional: IFCE, Unifor, Unichristus, UFC ou UECE.</small>}</label><label className="full">Senha<input name="password" type="password" minLength="10" required autoComplete={modal === 'login' ? 'current-password' : 'new-password'} />{modal === 'register' && <small>Mínimo de 10 caracteres.</small>}</label><button className="btn btn-orange full" type="submit">{modal === 'login' ? 'Entrar na minha conta' : 'Criar minha conta'} <ArrowRight size={16} /></button><p className="form-switch full">{modal === 'login' ? 'Ainda não tem conta?' : 'Já faz parte da Movexa?'} <button type="button" onClick={() => setModal(modal === 'login' ? 'register' : 'login')}>{modal === 'login' ? 'Cadastre-se' : 'Entrar'}</button></p></form>}
-      <p className="privacy-note">Ao continuar, você concorda com nossos termos de uso e política de privacidade.</p></section></div>}
+    {(modal === 'forgot' || modal === 'reset') && (
+      <div className="modal-backdrop">
+        <section className="modal" role="dialog" aria-modal="true">
+          <button className="modal-close" onClick={closeReset} aria-label="Fechar"><X /></button>
+          <span className="eyebrow">SUA CONTA</span>
+          <h2>{modal === 'forgot' ? 'Recupere sua senha.' : 'Crie uma nova senha.'}</h2>
+          <form className="form-grid" onSubmit={submitPasswordRecovery} key={modal}>
+            {modal === 'forgot' ? (
+              <label className="full">E-mail cadastrado<input name="email" type="email" required autoComplete="email" /></label>
+            ) : (
+              <>
+                <label className="full">Nova senha<input name="password" type="password" minLength="10" maxLength="72" required autoComplete="new-password" /><small>Mínimo de 10 caracteres.</small></label>
+                <label className="full">Repita a nova senha<input name="confirm" type="password" minLength="10" maxLength="72" required autoComplete="new-password" /></label>
+              </>
+            )}
+            <button className="btn btn-orange full" type="submit" disabled={sending}>{modal === 'forgot' ? 'Enviar link' : 'Salvar nova senha'}</button>
+            <p className="form-switch full"><button type="button" onClick={() => { closeReset(); setModal(modal === 'forgot' ? 'login' : 'forgot'); }}>{modal === 'forgot' ? 'Voltar para o login' : 'Pedir um novo link'}</button></p>
+          </form>
+        </section>
+      </div>
+    )}
+    {modal && !['details', 'forgot', 'reset'].includes(modal) && <div className="modal-backdrop" onClick={(event) => event.target === event.currentTarget && setModal('')}><section className="modal" role="dialog" aria-modal="true"><button className="modal-close" onClick={() => setModal('')} aria-label="Fechar"><X /></button><span className="eyebrow">{modal === 'listing' ? 'PASSE ADIANTE' : 'BEM-VINDO À MOVEXA'}</span><h2>{modal === 'listing' ? 'Publique seu anúncio.' : modal === 'login' ? 'Que bom ter você de volta.' : 'Seu lugar também é aqui.'}</h2>
+      {modal === 'listing' ? <form onSubmit={createListing} className="form-grid"><label>Título<input name="title" minLength="3" required placeholder="Ex.: Livro de Cálculo" /></label><label>Categoria<input name="category" required placeholder="Ex.: Livros" /></label><label className="full">Descrição<textarea name="description" required minLength="10" placeholder="Conte sobre o material..." /></label><label>Modalidade<select name="dealType" value={listingDeal} onChange={(event) => setListingDeal(event.target.value)}><option value="SALE">Venda</option><option value="TRADE">Troca</option><option value="DONATION">Doação</option><option value="RENTAL">Aluguel</option></select></label><label>Preço (R$)<input name="price" type="number" min="0" step="0.01" value={listingPrice} onChange={(event) => setListingPrice(event.target.value)} placeholder="Deixe em branco se não se aplica" /></label><PriceBreakdown dealType={listingDeal} price={listingPrice} /><label>Condição<select name="condition"><option value="GOOD">Bom estado</option><option value="NEW">Novo</option><option value="LIKE_NEW">Quase novo</option><option value="FAIR">Usado</option></select></label><label>Localização<input name="location" required defaultValue={user?.location || ''} placeholder="Cidade, UF" /></label><label className="full">Foto do material (PNG, JPG ou WEBP)<input name="image" type="file" accept="image/png,image/jpeg,image/webp" onChange={(event) => { const file = event.target.files?.[0]; setImagePreview(file ? URL.createObjectURL(file) : ""); }} /><small>Selecione uma imagem de até 5 MB.</small></label>{imagePreview && <div className="image-preview full"><img src={imagePreview} alt="Prévia da imagem do anúncio" /></div>}<label className="terms-accept full"><input type="checkbox" required /><span>Li e aceito os <button type="button" onClick={() => setTermsRole('seller')}>termos de uso do vendedor</button>.</span></label><button className="btn btn-orange full" type="submit">Enviar para aprovação <ArrowRight size={16} /></button></form> : <form onSubmit={submitAuth} className="form-grid">{modal === 'register' && <><label className="full">Nome completo<input name="name" minLength="2" required autoComplete="name" /></label><label className="full">Curso<input name="course" required /></label><label className="full">Cidade, estado<input name="location" required placeholder="Ex.: São Paulo, SP" /></label></>}<label className="full">E-mail<input name="email" type="email" required autoComplete="email" />{modal === 'register' && <small>Use seu e-mail institucional: IFCE, Unifor, Unichristus, UFC ou UECE.</small>}</label><label className="full">Senha<input name="password" type="password" minLength="10" required autoComplete={modal === 'login' ? 'current-password' : 'new-password'} />{modal === 'register' && <small>Mínimo de 10 caracteres.</small>}</label>{modal === 'register' && <label className="terms-accept full"><input type="checkbox" required /><span>Li e aceito os termos de uso do <button type="button" onClick={() => setTermsRole('buyer')}>comprador</button> e do <button type="button" onClick={() => setTermsRole('seller')}>vendedor</button>.</span></label>}<button className="btn btn-orange full" type="submit">{modal === 'login' ? 'Entrar na minha conta' : 'Criar minha conta'} <ArrowRight size={16} /></button>{modal === 'login' && <p className="form-switch full"><button type="button" onClick={() => setModal('forgot')}>Esqueci minha senha</button></p>}<p className="form-switch full">{modal === 'login' ? 'Ainda não tem conta?' : 'Já faz parte da Movexa?'} <button type="button" onClick={() => setModal(modal === 'login' ? 'register' : 'login')}>{modal === 'login' ? 'Cadastre-se' : 'Entrar'}</button></p></form>}
+      <p className="privacy-note">Termos de uso: <button type="button" className="terms-link" onClick={() => setTermsRole('buyer')}>comprador</button> · <button type="button" className="terms-link" onClick={() => setTermsRole('seller')}>vendedor</button></p></section></div>}
+    {termsRole && <Terms role={termsRole} onChange={setTermsRole} onClose={() => setTermsRole('')} />}
   </>;
 }
 

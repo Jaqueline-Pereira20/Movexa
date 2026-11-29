@@ -5,6 +5,123 @@ const { requireAuth, requireAdmin } = require('../auth');
 const { upload } = require('../upload');
 
 const router = express.Router();
+const { withdrawalDeadline, formatDeadline } = require('../withdrawal');
+const isPaidDeal = (type) => type === 'SALE' || type === 'RENTAL';
+const hasReceipt = (delivery) => Boolean(delivery.receiptImageUrl || delivery.receiptText);
+const reasonSchema = z.object({ reason: z.string().trim().min(5).max(500) });
+
+// Cancela uma negociação aberta ou aceita. Participantes só podem desistir
+// antes de qualquer comprovante; depois disso, apenas a administração.
+async function cancelDeal(req, res, next, asAdmin) {
+  try {
+    const parsed = reasonSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Informe o motivo do cancelamento (pelo menos 5 caracteres).' });
+
+    const result = await prisma.$transaction(async (tx) => {
+      const deal = await tx.negotiation.findUnique({
+        where: { id: req.params.id },
+        include: { listing: true, participantPayments: true, deliveries: true }
+      });
+
+      if (!deal) return { error: 'Negociação não encontrada.', code: 404 };
+      if (!asAdmin && ![deal.buyerId, deal.sellerId].includes(req.user.sub)) {
+        return { error: 'Esta negociação não pertence à sua conta.', code: 403 };
+      }
+      if (!['OPEN', 'ACCEPTED'].includes(deal.status)) {
+        return { error: 'Esta negociação já foi encerrada.', code: 400 };
+      }
+      // Comprador de uma venda: pode desistir até 7 dias corridos após confirmar o recebimento.
+      const buyerOfSale = deal.listing.dealType === 'SALE' && deal.buyerId === req.user.sub;
+      if (!asAdmin && buyerOfSale) {
+        const deadline = withdrawalDeadline(deal);
+        if (deadline && new Date() > deadline) {
+          return { error: `O prazo de 7 dias para desistir terminou em ${formatDeadline(deadline)}.`, code: 400 };
+        }
+      } else if (!asAdmin && deal.deliveries.some((item) => hasReceipt(item) || item.proofImageUrl || item.confirmedAt)) {
+        return { error: 'A entrega já foi registrada. Fale com a administração para cancelar.', code: 400 };
+      }
+
+      // Pagamento informado ou aprovado precisa ser conferido e devolvido pelo admin.
+      const refundPending = deal.participantPayments.some((item) => item.status !== 'DECLINED');
+      const updated = await tx.negotiation.updateMany({
+        where: { id: deal.id, status: deal.status },
+        data: {
+          status: 'CANCELLED',
+          cancelledAt: new Date(),
+          cancelledById: req.user.sub,
+          cancelReason: parsed.data.reason,
+          refundPending
+        }
+      });
+
+      if (updated.count !== 1) return { error: 'A negociação foi alterada. Atualize a página.', code: 409 };
+      return { refundPending };
+    }, { isolationLevel: 'Serializable' });
+
+    if (result.error) return res.status(result.code).json({ error: result.error });
+
+    const negotiation = await prisma.negotiation.findUnique({
+      where: { id: req.params.id },
+      select: { id: true, status: true, cancelledAt: true, cancelledById: true, cancelReason: true, refundPending: true, refundedAt: true }
+    });
+    res.json({
+      negotiation,
+      message: result.refundPending
+        ? 'Negociação cancelada. A administração vai analisar o reembolso.'
+        : 'Negociação cancelada.'
+    });
+  } catch (error) { next(error); }
+}
+
+router.post('/:id/cancel', requireAuth, (req, res, next) => cancelDeal(req, res, next, false));
+router.patch('/admin/:id/cancel', requireAuth, requireAdmin, (req, res, next) => cancelDeal(req, res, next, true));
+
+// Negociações com pagamento ou canceladas, para as abas do painel.
+router.get('/admin/overview', requireAuth, requireAdmin, async (_req, res, next) => {
+  try {
+    const person = { select: { id: true, name: true, email: true } };
+    const items = await prisma.negotiation.findMany({
+      where: { OR: [{ participantPayments: { some: {} } }, { payment: { isNot: null } }, { status: 'CANCELLED' }] },
+      include: {
+        listing: { select: { id: true, title: true, dealType: true, price: true } },
+        buyer: person,
+        seller: person,
+        payment: true,
+        participantPayments: { include: { payer: person } },
+        deliveries: true
+      },
+      orderBy: { updatedAt: 'desc' }
+    });
+    res.json({ items });
+  } catch (error) { next(error); }
+});
+
+router.get('/admin/refunds', requireAuth, requireAdmin, async (_req, res, next) => {
+  try {
+    const items = await prisma.negotiation.findMany({
+      where: { status: 'CANCELLED', refundPending: true },
+      include: {
+        listing: { select: { id: true, title: true, dealType: true } },
+        buyer: { select: { id: true, name: true, email: true } },
+        seller: { select: { id: true, name: true, email: true } },
+        participantPayments: { include: { payer: { select: { id: true, name: true, email: true } } } }
+      },
+      orderBy: { cancelledAt: 'asc' }
+    });
+    res.json({ items });
+  } catch (error) { next(error); }
+});
+
+router.patch('/admin/:id/refund', requireAuth, requireAdmin, async (req, res, next) => {
+  try {
+    const updated = await prisma.negotiation.updateMany({
+      where: { id: req.params.id, status: 'CANCELLED', refundPending: true },
+      data: { refundPending: false, refundedAt: new Date() }
+    });
+    if (updated.count !== 1) return res.status(409).json({ error: 'Não há reembolso pendente para esta negociação.' });
+    res.json({ message: 'Reembolso marcado como resolvido.' });
+  } catch (error) { next(error); }
+});
 router.get('/admin/payments', requireAuth, requireAdmin, async (req, res, next) => {
   try {
     const items = await prisma.participantPayment.findMany({
@@ -179,7 +296,7 @@ router.get('/admin/payouts', requireAuth, requireAdmin, async (req, res, next) =
     const items = await prisma.negotiation.findMany({
       where: {
         status: 'ACCEPTED',
-        listing: { dealType: 'SALE' },
+        listing: { dealType: { in: ['SALE', 'RENTAL'] } },
         payment: {
           is: {
             status: 'APPROVED',
@@ -188,7 +305,7 @@ router.get('/admin/payouts', requireAuth, requireAdmin, async (req, res, next) =
         },
         deliveries: {
           some: {
-            receiptImageUrl: { not: null },
+            OR: [{ receiptImageUrl: { not: null } }, { receiptText: { not: null } }],
             confirmedAt: { not: null }
           }
         }
@@ -222,8 +339,8 @@ router.patch('/admin/:id/payout/authorize', requireAuth, requireAdmin, async (re
       });
 
       if (!deal) return { error: 'Negociação não encontrada.', code: 404 };
-      if (deal.listing.dealType !== 'SALE') {
-        return { error: 'Esta autorização é exclusiva para vendas.', code: 400 };
+      if (!isPaidDeal(deal.listing.dealType)) {
+        return { error: 'Esta autorização é exclusiva para vendas e aluguéis.', code: 400 };
       }
       if (deal.status !== 'ACCEPTED') {
         return { error: 'Esta negociação não está aguardando liberação.', code: 400 };
@@ -236,11 +353,16 @@ router.patch('/admin/:id/payout/authorize', requireAuth, requireAdmin, async (re
       }
 
       const receiptConfirmed = deal.deliveries.some((delivery) =>
-        Boolean(delivery.receiptImageUrl && delivery.confirmedAt)
+        Boolean(hasReceipt(delivery) && delivery.confirmedAt)
       );
 
       if (!receiptConfirmed) {
-        return { error: 'O comprador precisa enviar a foto e confirmar o recebimento antes da liberação.', code: 400 };
+        return { error: 'O comprador precisa enviar uma foto ou um texto e confirmar o recebimento antes da liberação.', code: 400 };
+      }
+
+      const deadline = withdrawalDeadline(deal);
+      if (deadline && new Date() <= deadline) {
+        return { error: `O comprador pode desistir até ${formatDeadline(deadline)}. A liberação só é possível depois desse prazo.`, code: 400 };
       }
 
       const now = new Date();
@@ -270,10 +392,12 @@ router.patch('/admin/:id/payout/authorize', requireAuth, requireAdmin, async (re
         throw new Error('Não foi possível concluir a negociação.');
       }
 
-      await tx.listing.updateMany({
-        where: { id: deal.listingId, status: 'ACTIVE' },
-        data: { status: 'SOLD' }
-      });
+      if (deal.listing.dealType === 'SALE') {
+        await tx.listing.updateMany({
+          where: { id: deal.listingId, status: 'ACTIVE' },
+          data: { status: 'SOLD' }
+        });
+      }
 
       return { authorizedAt: now };
     });
@@ -284,7 +408,7 @@ router.patch('/admin/:id/payout/authorize', requireAuth, requireAdmin, async (re
 
     res.json({
       ...result,
-      message: 'Liberação autorizada pela administração. Venda concluída.'
+      message: 'Liberação autorizada pela administração. Negociação concluída.'
     });
   } catch (error) {
     next(error);
@@ -578,9 +702,10 @@ router.post('/:id/deliveries/:deliveryId/proof', requireAuth, upload.single('ima
       });
 
       if (!delivery) return { error: 'Entrega não encontrada.', code: 404 };
-      if (deal.listing.dealType === 'SALE') {
-        return { error: 'Nas vendas, a foto do produto recebido deve ser enviada pelo comprador.', code: 403 };
-      }      if (delivery.senderId !== req.user.sub) return { error: 'Somente o responsável por esta entrega pode enviar a foto.', code: 403 };
+      if (isPaidDeal(deal.listing.dealType)) {
+        return { error: 'Em vendas e aluguéis, o comprovante deve ser enviado por quem recebeu o produto.', code: 403 };
+      }
+      if (delivery.senderId !== req.user.sub) return { error: 'Somente o responsável por esta entrega pode enviar a foto.', code: 403 };
       if (delivery.confirmedAt) return { error: 'Esta entrega já foi confirmada.', code: 400 };
 
       const type = deal.listing.dealType;
@@ -631,8 +756,12 @@ router.post('/:id/deliveries/:deliveryId/proof', requireAuth, upload.single('ima
 
 router.post('/:id/deliveries/:deliveryId/receipt', requireAuth, upload.single('image'), async (req, res, next) => {
   try {
-    if (!req.file) {
-      return res.status(400).json({ error: 'Envie uma foto do produto recebido.' });
+    const receiptText = String(req.body?.text || '').trim();
+    if (!req.file && !receiptText) {
+      return res.status(400).json({ error: 'Envie uma foto ou escreva um texto confirmando que recebeu o produto.' });
+    }
+    if (receiptText && (receiptText.length < 10 || receiptText.length > 1000)) {
+      return res.status(400).json({ error: 'O texto deve ter entre 10 e 1000 caracteres.' });
     }
 
     const result = await prisma.$transaction(async (tx) => {
@@ -643,8 +772,8 @@ router.post('/:id/deliveries/:deliveryId/receipt', requireAuth, upload.single('i
 
       if (!deal) return { error: 'Negociação não encontrada.', code: 404 };
       if (deal.status !== 'ACCEPTED') return { error: 'Esta negociação não está em andamento.', code: 400 };
-      if (deal.listing.dealType !== 'SALE') {
-        return { error: 'Esta confirmação por foto é exclusiva para vendas.', code: 400 };
+      if (!isPaidDeal(deal.listing.dealType)) {
+        return { error: 'Este comprovante é exclusivo para vendas e aluguéis.', code: 400 };
       }
 
       const delivery = await tx.delivery.findFirst({
@@ -653,10 +782,10 @@ router.post('/:id/deliveries/:deliveryId/receipt', requireAuth, upload.single('i
 
       if (!delivery) return { error: 'Entrega não encontrada.', code: 404 };
       if (delivery.receiverId !== req.user.sub || req.user.sub !== deal.buyerId) {
-        return { error: 'Somente o comprador pode enviar a foto do produto recebido.', code: 403 };
+        return { error: 'Somente o comprador pode enviar o comprovante de recebimento.', code: 403 };
       }
-      if (delivery.receiptImageUrl || delivery.confirmedAt) {
-        return { error: 'A foto do recebimento já foi enviada.', code: 409 };
+      if (hasReceipt(delivery) || delivery.confirmedAt) {
+        return { error: 'O comprovante de recebimento já foi enviado.', code: 409 };
       }
 
       const buyerPaymentApproved = deal.participantPayments.some((payment) =>
@@ -672,16 +801,18 @@ router.post('/:id/deliveries/:deliveryId/receipt', requireAuth, upload.single('i
           id: delivery.id,
           receiverId: req.user.sub,
           receiptImageUrl: null,
+          receiptText: null,
           confirmedAt: null
         },
         data: {
-          receiptImageUrl: `/uploads/${req.file.filename}`,
+          receiptImageUrl: req.file ? `/uploads/${req.file.filename}` : null,
+          receiptText: receiptText || null,
           receiptSentAt: new Date()
         }
       });
 
       if (updated.count !== 1) {
-        return { error: 'A foto já foi enviada. Atualize a página.', code: 409 };
+        return { error: 'O comprovante já foi enviado. Atualize a página.', code: 409 };
       }
 
       return { deliveryId: delivery.id };
@@ -701,7 +832,7 @@ router.post('/:id/deliveries/:deliveryId/receipt', requireAuth, upload.single('i
 
     res.json({
       delivery,
-      message: 'Foto do produto recebido enviada. Confirme o recebimento para continuar.'
+      message: 'Comprovante enviado. Confirme o recebimento para continuar.'
     });
   } catch (error) {
     next(error);
@@ -724,7 +855,7 @@ router.post('/:id/deliveries/:deliveryId/confirm', requireAuth, async (req, res,
 
       if (!delivery) return { error: 'Entrega não encontrada.', code: 404 };
       if (delivery.receiverId !== req.user.sub) return { error: 'Somente quem recebe pode confirmar esta entrega.', code: 403 };
-      if (deal.listing.dealType === 'SALE' ? !delivery.receiptImageUrl : !delivery.proofImageUrl) return { error: 'Aguarde o envio da foto necessária para confirmar o recebimento.', code: 400 };
+      if (isPaidDeal(deal.listing.dealType) ? !hasReceipt(delivery) : !delivery.proofImageUrl) return { error: 'Envie o comprovante necessário antes de confirmar o recebimento.', code: 400 };
       if (delivery.confirmedAt) return { error: 'Esta entrega já foi confirmada.', code: 409 };
 
       await tx.delivery.update({
@@ -754,7 +885,7 @@ router.post('/:id/deliveries/:deliveryId/confirm', requireAuth, async (req, res,
 
       let completed = false;
 
-      if (type !== 'SALE' && allDeliveriesConfirmed && allPaymentsApproved) {
+      if (!isPaidDeal(type) && allDeliveriesConfirmed && allPaymentsApproved) {
         const updatedDeal = await tx.negotiation.updateMany({
           where: { id: deal.id, status: 'ACCEPTED' },
           data: { status: 'COMPLETED' }
@@ -790,7 +921,7 @@ router.post('/:id/deliveries/:deliveryId/confirm', requireAuth, async (req, res,
       negotiationStatus: result.completed ? 'COMPLETED' : 'ACCEPTED',
       message: result.completed
         ? 'Todas as etapas foram concluídas. Negociação finalizada com sucesso!'
-        : result.dealType === 'SALE' ? 'Recebimento confirmado. Aguardando autorização da administração para liberação do valor.' : 'Recebimento confirmado. Aguardando as demais etapas da negociação.'
+        : isPaidDeal(result.dealType) ? 'Recebimento confirmado. Aguardando autorização da administração para liberação do valor.' : 'Recebimento confirmado. Aguardando as demais etapas da negociação.'
     });
   } catch (error) {
     next(error);

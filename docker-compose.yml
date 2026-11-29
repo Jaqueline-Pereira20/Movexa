@@ -27,6 +27,11 @@
       JWT_SECRET: ${JWT_SECRET:-local-development-secret-change-this-before-deploying}
       CLIENT_ORIGIN: http://localhost:5173
       UPLOAD_DIR: /app/uploads
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      MAIL_FROM: ${MAIL_FROM:-}
     ports:
       - "4000:4000"
     volumes:

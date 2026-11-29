@@ -62,6 +62,8 @@ model User {
   role         Role           @default(STUDENT)
   isVerified   Boolean        @default(false)
   isBlocked    Boolean        @default(false)
+  resetTokenHash      String?
+  resetTokenExpiresAt DateTime?
   createdAt    DateTime       @default(now())
   updatedAt    DateTime       @updatedAt
   listings     Listing[]
@@ -123,6 +125,11 @@ model Negotiation {
   participantPayments ParticipantPayment[]
   deliveries Delivery[]
   deliveryDeadline DateTime?
+  cancelledAt   DateTime?
+  cancelledById String?
+  cancelReason  String?
+  refundPending Boolean  @default(false)
+  refundedAt    DateTime?
   createdAt DateTime          @default(now())
   updatedAt DateTime          @updatedAt
 }
@@ -191,6 +198,7 @@ model Delivery {
   receiver       User        @relation("ReceivedDeliveries", fields: [receiverId], references: [id], onDelete: Cascade)
   proofImageUrl  String?
   receiptImageUrl String?
+  receiptText     String?
   receiptSentAt DateTime?
   sentAt         DateTime?
   confirmedAt    DateTime?

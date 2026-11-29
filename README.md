@@ -55,3 +55,7 @@ Novos anúncios entram como `PENDING`; apenas anúncios aprovados aparecem no ca
 Senhas são armazenadas com bcrypt; as rotas validam entradas, a API aplica Helmet, limite de requisições na autenticação e autorização por propriedade dos recursos. Configure segredos fortes, HTTPS, origens CORS específicas e backups do banco no ambiente de produção. JWT fica no armazenamento local do navegador nesta base inicial; para um lançamento público, recomendamos migrar para cookies HttpOnly/Secure e adicionar fluxo de confirmação de e-mail/recuperação de senha.
 
 A interface inclui imagens de demonstração e aceita URL de imagem no formulário. Upload seguro para Cloudinary/S3, confirmação de e-mail, recuperação de senha, fluxo de aluguel com devolução/taxas, denúncias, transações financeiras, termos completos e testes automatizados são etapas ainda necessárias antes de considerar a plataforma pronta para produção. Pagamentos reais não estão integrados.
+
+## Desistência de compra
+
+Em vendas, o comprador pode desistir até 23h59 (horário de Brasília) do 7º dia corrido após confirmar o recebimento. A liberação do valor ao vendedor só é possível depois desse prazo.
